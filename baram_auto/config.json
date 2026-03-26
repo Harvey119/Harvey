@@ -1,0 +1,35 @@
+{
+  "clients": [
+    {"id": 1, "enabled": true, "region": null, "hwnd": null},
+    {"id": 2, "enabled": true, "region": null, "hwnd": null},
+    {"id": 3, "enabled": true, "region": null, "hwnd": null},
+    {"id": 4, "enabled": true, "region": null, "hwnd": null}
+  ],
+  "features": {
+    "auto_hunt": true,
+    "adventure": true,
+    "achievement": true,
+    "shrine": true,
+    "hunting_road": true,
+    "guild": true,
+    "mining": false,
+    "fantasy_trial": false
+  },
+  "adventure_times": ["00:00", "00:30", "09:10", "09:40"],
+  "image_similarity": 0.85,
+  "telegram": {
+    "bot_token": "",
+    "chat_id": "",
+    "notify": {
+      "auto_hunt": true,
+      "adventure": true,
+      "achievement": true,
+      "shrine": true,
+      "hunting_road": true,
+      "guild": true,
+      "mining": true,
+      "error": true,
+      "midnight_reset": true
+    }
+  }
+}
