@@ -1,6 +1,6 @@
 """
 바람의나라 자동화 툴 v1.0
-1단계: GUI 뼈대 + HWND 자동 매핑 + 이미지 탐색 기본 동작
+2단계: 자동사냥 루프 (클릭 + 60분/122분 타이머 + 팝업 처리)
 """
 
 import tkinter as tk
@@ -11,7 +11,7 @@ import sys
 import time
 import threading
 import logging
-from datetime import datetime
+from datetime import datetime, date
 from pathlib import Path
 
 # Windows 전용 모듈 (실행 환경 체크)
@@ -31,6 +31,20 @@ try:
     CV2_AVAILABLE = True
 except ImportError:
     CV2_AVAILABLE = False
+
+try:
+    import pyautogui
+    pyautogui.FAILSAFE = True   # 마우스 좌상단 → 즉시 종료
+    pyautogui.PAUSE = 0.05
+    PYAUTOGUI_AVAILABLE = True
+except ImportError:
+    PYAUTOGUI_AVAILABLE = False
+
+try:
+    import requests as _requests
+    REQUESTS_AVAILABLE = True
+except ImportError:
+    REQUESTS_AVAILABLE = False
 
 # ─────────────────────────────────────────────
 # 경로 설정
@@ -54,6 +68,11 @@ IMAGE_FILES = [
 ]
 
 GAME_WINDOW_TITLE = "Kingdom of the Winds"
+
+HUNT_TIMER_MIN  = 60    # 사냥의 길 수령 기준 (분)
+POPUP_TIMER_MIN = 122   # 팝업 대기 시작 기준 (분)
+POPUP_WAIT_MAX  = 5     # 팝업 최대 대기 (분)
+FAIL_LIMIT      = 5     # 연속 이미지 탐색 실패 → 클라이언트 비활성
 
 
 # ─────────────────────────────────────────────
@@ -90,6 +109,95 @@ class Logger:
         line = f"[{timestamp}] {msg}"
         if self.log_callback:
             self.log_callback(line)
+
+
+# ─────────────────────────────────────────────
+# TelegramNotifier
+# ─────────────────────────────────────────────
+class TelegramNotifier:
+    def __init__(self, cfg: dict, logger: "Logger"):
+        self.cfg = cfg
+        self.logger = logger
+
+    def _enabled(self, key: str) -> bool:
+        return self.cfg.get("notify", {}).get(key, True)
+
+    def send(self, msg: str, key: str = "error"):
+        if not REQUESTS_AVAILABLE:
+            return
+        token = self.cfg.get("bot_token", "").strip()
+        chat_id = self.cfg.get("chat_id", "").strip()
+        if not token or not chat_id:
+            return
+        if not self._enabled(key):
+            return
+        threading.Thread(target=self._post, args=(token, chat_id, msg), daemon=True).start()
+
+    def _post(self, token: str, chat_id: str, msg: str):
+        try:
+            url = f"https://api.telegram.org/bot{token}/sendMessage"
+            _requests.post(url, data={"chat_id": chat_id, "text": msg}, timeout=10)
+        except Exception as e:
+            self.logger.error(f"텔레그램 전송 실패: {e}")
+
+
+# ─────────────────────────────────────────────
+# DailyCounter — 기능별 일일 카운트 (JSON 저장)
+# ─────────────────────────────────────────────
+class DailyCounter:
+    """
+    count_YYYY-MM-DD.json 구조:
+    {
+      "hunting_road": {"1": true, "2": false, ...},  # 클라이언트별 수령 여부
+      ...
+    }
+    """
+
+    def __init__(self):
+        self._today = str(date.today())
+        self._data: dict = {}
+        self._lock = threading.Lock()
+        self._load()
+
+    def _path(self) -> Path:
+        return LOG_DIR / f"count_{self._today}.json"
+
+    def _load(self):
+        p = self._path()
+        if p.exists():
+            with open(p, encoding="utf-8") as f:
+                self._data = json.load(f)
+        else:
+            self._data = {}
+
+    def _save(self):
+        with open(self._path(), "w", encoding="utf-8") as f:
+            json.dump(self._data, f, ensure_ascii=False, indent=2)
+
+    def _check_date(self):
+        today = str(date.today())
+        if today != self._today:
+            self._today = today
+            self._data = {}
+            self._save()
+
+    def is_done(self, feature: str, client_id: int | str) -> bool:
+        with self._lock:
+            self._check_date()
+            return self._data.get(feature, {}).get(str(client_id), False)
+
+    def mark_done(self, feature: str, client_id: int | str):
+        with self._lock:
+            self._check_date()
+            self._data.setdefault(feature, {})[str(client_id)] = True
+            self._save()
+
+    def reset(self):
+        """자정 수동 초기화"""
+        with self._lock:
+            self._today = str(date.today())
+            self._data = {}
+            self._save()
 
 
 # ─────────────────────────────────────────────
@@ -250,6 +358,220 @@ class ClientMapper:
     def is_mapped(self, client_id: int) -> bool:
         client = next((c for c in self.clients if c["id"] == client_id), None)
         return client is not None and client.get("hwnd") is not None
+
+
+# ─────────────────────────────────────────────
+# AutoHuntEngine — 자동사냥 메인 루프
+# ─────────────────────────────────────────────
+class AutoHuntEngine:
+    """
+    플로우:
+      클라이언트 N hunt_icon 탐색 → 클릭
+      → 60분: 사냥의 길 수령 (조건부)
+      → 122분: hunt_popup 대기 최대 5분
+      → 팝업 처리 → 다음 클라이언트
+    """
+
+    def __init__(
+        self,
+        clients: list,
+        features: dict,
+        mapper: "ClientMapper",
+        matcher: "ImageMatcher",
+        counter: DailyCounter,
+        notifier: TelegramNotifier,
+        logger: Logger,
+        status_callback=None,   # (client_id, elapsed_sec, phase) → None
+    ):
+        self.clients = clients
+        self.features = features
+        self.mapper = mapper
+        self.matcher = matcher
+        self.counter = counter
+        self.notifier = notifier
+        self.logger = logger
+        self.status_callback = status_callback
+
+        self._stop_event = threading.Event()
+        self.pause_flag = False          # 일일기능이 True로 설정 → 타이머 일시정지
+        self._thread: threading.Thread | None = None
+
+        # 클라이언트별 연속 실패 카운트
+        self._fail_counts: dict[int, int] = {c["id"]: 0 for c in clients}
+
+    # ── 외부 제어 ──────────────────────────────
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self.run_loop, daemon=True, name="AutoHunt")
+        self._thread.start()
+
+    def stop(self):
+        self._stop_event.set()
+
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    # ── 메인 루프 ─────────────────────────────
+    def run_loop(self):
+        self.logger.info("자동사냥 루프 시작")
+        while not self._stop_event.is_set():
+            active = [c for c in self.clients if c.get("enabled") and c.get("hwnd")]
+            if not active:
+                self.logger.warning("활성 클라이언트 없음 — 30초 후 재시도")
+                self._sleep(30)
+                continue
+
+            for client in active:
+                if self._stop_event.is_set():
+                    break
+                self._run_client(client)
+
+        self.logger.info("자동사냥 루프 종료")
+
+    def _run_client(self, client: dict):
+        cid = client["id"]
+        region = client["region"]
+
+        # 포커스
+        if not self.mapper.focus_client(cid):
+            self._record_fail(client)
+            return
+
+        # hunt_icon 클릭
+        pos = self.matcher.find_in_region("hunt_icon", region)
+        if not pos:
+            self.logger.warning(f"C{cid} hunt_icon 미발견")
+            self._record_fail(client)
+            return
+
+        self._click(pos)
+        self._reset_fail(cid)
+        self.logger.info(f"C{cid} 자동사냥 시작")
+        self.notifier.send(f"[C{cid}] 자동사냥 시작", key="auto_hunt")
+
+        hunt_done_60 = False
+        start_time = time.monotonic()
+
+        # 60분 / 122분 타이머 루프
+        while not self._stop_event.is_set():
+            self._wait_if_paused()
+            elapsed = time.monotonic() - start_time  # pause_flag 중에도 monotonic 진행
+            elapsed_min = elapsed / 60
+
+            # 상태 콜백 (GUI 업데이트)
+            if self.status_callback:
+                phase = "hunt_60" if elapsed_min < HUNT_TIMER_MIN else "hunt_122"
+                self.status_callback(cid, elapsed, phase)
+
+            # 60분: 사냥의 길 수령
+            if not hunt_done_60 and elapsed_min >= HUNT_TIMER_MIN:
+                if self.features.get("hunting_road", True):
+                    self._do_hunting_road(client)
+                hunt_done_60 = True
+
+            # 122분: 팝업 대기
+            if elapsed_min >= POPUP_TIMER_MIN:
+                self._handle_popup(client)
+                break
+
+            self._sleep(3)
+
+    # ── 사냥의 길 수령 ─────────────────────────
+    def _do_hunting_road(self, client: dict):
+        cid = client["id"]
+        if self.counter.is_done("hunting_road", cid):
+            self.logger.info(f"C{cid} 사냥의 길 — 당일 완료, 스킵")
+            return
+
+        if not self.mapper.focus_client(cid):
+            return
+
+        self.logger.info(f"C{cid} 사냥의 길 수령 시작")
+        self._hotkey("ctrl", "shift", "e")
+        time.sleep(0.8)
+
+        found = self.matcher.click_if_found(
+            "hunting_reward", client["region"],
+            action_callback=lambda pos: self._click(pos)
+        )
+        if found:
+            time.sleep(0.3)
+            self._press("escape")
+            self.counter.mark_done("hunting_road", cid)
+            self.logger.info(f"C{cid} 사냥의 길 수령 완료 ✅")
+            self.notifier.send(f"[C{cid}] 사냥의 길 수령 완료", key="hunting_road")
+        else:
+            self.logger.warning(f"C{cid} 사냥의 길 hunting_reward 미발견")
+            self.notifier.send(f"[C{cid}] 사냥의 길 hunting_reward 미발견 ⚠", key="error")
+
+    # ── 팝업 처리 ─────────────────────────────
+    def _handle_popup(self, client: dict):
+        cid = client["id"]
+        region = client["region"]
+        deadline = time.monotonic() + POPUP_WAIT_MAX * 60
+
+        self.logger.info(f"C{cid} hunt_popup 대기 (최대 {POPUP_WAIT_MAX}분)")
+        if self.status_callback:
+            self.status_callback(cid, 0, "popup_wait")
+
+        while not self._stop_event.is_set():
+            pos = self.matcher.find_in_region("hunt_popup", region)
+            if pos:
+                self._click(pos)
+                time.sleep(0.5)
+                self.logger.info(f"C{cid} hunt_popup 처리 완료")
+                return
+
+            if time.monotonic() > deadline:
+                msg = f"[C{cid}] 자동사냥 팝업 {POPUP_WAIT_MAX}분 미감지 — 강제 다음 클라이언트 이동"
+                self.logger.error(msg)
+                self.notifier.send(msg, key="error")
+                return
+
+            self._sleep(5)
+
+    # ── 연속 실패 관리 ────────────────────────
+    def _record_fail(self, client: dict):
+        cid = client["id"]
+        self._fail_counts[cid] = self._fail_counts.get(cid, 0) + 1
+        if self._fail_counts[cid] >= FAIL_LIMIT:
+            client["enabled"] = False
+            msg = f"[C{cid}] 연속 {FAIL_LIMIT}회 실패 — 클라이언트 비활성"
+            self.logger.error(msg)
+            self.notifier.send(msg, key="error")
+
+    def _reset_fail(self, cid: int):
+        self._fail_counts[cid] = 0
+
+    # ── 유틸 ──────────────────────────────────
+    def _click(self, pos: tuple):
+        if PYAUTOGUI_AVAILABLE:
+            pyautogui.click(pos[0], pos[1])
+        else:
+            self.logger.warning(f"pyautogui 미설치 — click({pos}) 스킵")
+
+    def _hotkey(self, *keys):
+        if PYAUTOGUI_AVAILABLE:
+            pyautogui.hotkey(*keys)
+        else:
+            self.logger.warning(f"pyautogui 미설치 — hotkey{keys} 스킵")
+
+    def _press(self, key: str):
+        if PYAUTOGUI_AVAILABLE:
+            pyautogui.press(key)
+        else:
+            self.logger.warning(f"pyautogui 미설치 — press({key}) 스킵")
+
+    def _sleep(self, sec: float):
+        """stop_event를 감시하며 슬립"""
+        self._stop_event.wait(timeout=sec)
+
+    def _wait_if_paused(self):
+        """pause_flag가 True인 동안 대기 (타이머 일시정지)"""
+        while self.pause_flag and not self._stop_event.is_set():
+            time.sleep(0.5)
 
 
 # ─────────────────────────────────────────────
@@ -604,6 +926,22 @@ class StatusPanel(ttk.LabelFrame):
         self.hunt_timer_var = tk.StringVar(value="")
         ttk.Label(self, textvariable=self.hunt_timer_var, foreground="gray").pack(anchor="w", padx=8)
 
+    def update_hunt_status(self, cid: int, elapsed_sec: float, phase: str):
+        """자동사냥 타이머 상태를 GUI에서 안전하게 업데이트"""
+        if phase == "hunt_60":
+            remain = max(0, HUNT_TIMER_MIN * 60 - elapsed_sec)
+            m, s = divmod(int(remain), 60)
+            self.state_var.set(f"▶ C{cid} 자동사냥 진행 중")
+            self.hunt_timer_var.set(f"⏳ 사냥의 길 수령까지: {m:02d}:{s:02d}")
+        elif phase == "hunt_122":
+            remain = max(0, POPUP_TIMER_MIN * 60 - elapsed_sec)
+            m, s = divmod(int(remain), 60)
+            self.state_var.set(f"▶ C{cid} 자동사냥 진행 중")
+            self.hunt_timer_var.set(f"⏳ 팝업 대기까지: {m:02d}:{s:02d}")
+        elif phase == "popup_wait":
+            self.state_var.set(f"⏳ C{cid} 팝업 대기 중...")
+            self.hunt_timer_var.set("")
+
 
 # ─────────────────────────────────────────────
 # GUI — LogPanel
@@ -657,6 +995,9 @@ class App(tk.Tk):
             similarity=self.config_data.get("image_similarity", 0.85)
         )
         self.mapper = ClientMapper(self.config_data["clients"], self.logger)
+        self.counter = DailyCounter()
+        self.notifier = TelegramNotifier(self.config_data["telegram"], self.logger)
+        self.hunt_engine: AutoHuntEngine | None = None
 
         # 레이아웃
         self._build_ui()
@@ -771,27 +1112,68 @@ class App(tk.Tk):
         if self.log_panel:
             self.after(0, lambda: self.log_panel.append(line))
 
-    # ── 시작 / 정지 (2단계에서 엔진 연결) ─────
+    # ── 시작 / 정지 ───────────────────────────
     def _start(self):
-        # 이미지 미등록 체크
-        missing = [n for n in IMAGE_FILES
-                   if not (IMAGES_DIR / f"{n}.png").exists()
-                   and n not in ("mining_icon", "mining_equipment")]
-        if missing:
+        if self.hunt_engine and self.hunt_engine.is_running():
+            messagebox.showinfo("알림", "이미 실행 중입니다.")
+            return
+
+        # 이미지 미등록 체크 (자동사냥 필수 이미지)
+        required = ["hunt_icon", "hunt_popup"]
+        missing_required = [n for n in required if not (IMAGES_DIR / f"{n}.png").exists()]
+        if missing_required:
+            messagebox.showerror(
+                "이미지 미등록",
+                f"자동사냥 필수 이미지 미등록:\n" + "\n".join(missing_required)
+            )
+            return
+
+        # 선택적 이미지 경고 (차단하지 않음)
+        optional_missing = [
+            n for n in IMAGE_FILES
+            if not (IMAGES_DIR / f"{n}.png").exists()
+            and n not in required + ["mining_icon", "mining_equipment"]
+        ]
+        if optional_missing:
             ans = messagebox.askyesno(
                 "이미지 미등록",
-                f"미등록 이미지 {len(missing)}개:\n" + "\n".join(missing[:5]) +
-                ("\n..." if len(missing) > 5 else "") +
-                "\n\n그래도 시작하시겠습니까?"
+                f"일부 이미지 미등록 ({len(optional_missing)}개):\n" +
+                "\n".join(optional_missing[:5]) +
+                ("\n..." if len(optional_missing) > 5 else "") +
+                "\n\n자동사냥만 시작하시겠습니까?"
             )
             if not ans:
                 return
-        self.logger.info("툴 시작 (2단계 엔진 미연결 — 설정/매핑 확인 단계)")
-        self.status_panel.state_var.set("▶ 실행 중 (1단계)")
+
+        # 텔레그램 설정 동기화
+        self.config_data["telegram"]["bot_token"] = self.telegram_panel.get_token()
+        self.config_data["telegram"]["chat_id"] = self.telegram_panel.get_chat_id()
+        self.notifier.cfg = self.config_data["telegram"]
+
+        def _status_cb(cid, elapsed, phase):
+            self.after(0, lambda: self.status_panel.update_hunt_status(cid, elapsed, phase))
+
+        self.hunt_engine = AutoHuntEngine(
+            clients=self.config_data["clients"],
+            features=self.config_data["features"],
+            mapper=self.mapper,
+            matcher=self.matcher,
+            counter=self.counter,
+            notifier=self.notifier,
+            logger=self.logger,
+            status_callback=_status_cb,
+        )
+        self.hunt_engine.start()
+        self.logger.info("툴 시작 ▶")
+        self.status_panel.state_var.set("▶ 자동사냥 시작됨")
 
     def _stop(self):
-        self.logger.info("툴 정지")
+        if self.hunt_engine:
+            self.hunt_engine.stop()
+            self.hunt_engine = None
+        self.logger.info("툴 정지 ⏹")
         self.status_panel.state_var.set("⏸ 정지")
+        self.status_panel.hunt_timer_var.set("")
 
     def _on_close(self):
         self._stop()
