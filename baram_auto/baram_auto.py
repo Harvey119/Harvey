@@ -192,6 +192,28 @@ class DailyCounter:
             self._data.setdefault(feature, {})[str(client_id)] = True
             self._save()
 
+    # ── 환수의 모험 슬롯별 카운트 ─────────────
+    def adv_count(self, client_id: int | str, slot: int) -> int:
+        """0~2 반환 (slot: 1~4)"""
+        with self._lock:
+            self._check_date()
+            return self._data.get("adventure", {}).get(f"{client_id}_{slot}", 0)
+
+    def adv_increment(self, client_id: int | str, slot: int):
+        with self._lock:
+            self._check_date()
+            key = f"{client_id}_{slot}"
+            cur = self._data.setdefault("adventure", {}).get(key, 0)
+            self._data["adventure"][key] = min(cur + 1, 2)
+            self._save()
+
+    def adv_slots_summary(self, client_id: int | str) -> list[int]:
+        """슬롯 1~4의 카운트 리스트 반환 [c1, c2, c3, c4]"""
+        with self._lock:
+            self._check_date()
+            adv = self._data.get("adventure", {})
+            return [adv.get(f"{client_id}_{s}", 0) for s in range(1, 5)]
+
     def reset(self):
         """자정 수동 초기화"""
         with self._lock:
@@ -575,6 +597,193 @@ class AutoHuntEngine:
 
 
 # ─────────────────────────────────────────────
+# AdventureEngine — 환수의 모험 독립 스레드
+# ─────────────────────────────────────────────
+class AdventureEngine:
+    """
+    스케줄 시각(기본: 00:00 / 00:30 / 09:10 / 09:40)에 진입해
+    전체 클라이언트의 슬롯 1~4를 순차 처리.
+    자동사냥과 독립 스레드로 동작 (pause_flag 사용 안 함).
+    """
+
+    ADV_MAX = 2          # 슬롯 1회당 일일 최대 실행 횟수
+    SLOT_DELAY = 1.0     # 슬롯 간 대기(초)
+    CLIENT_DELAY = 1.5   # 클라이언트 간 대기(초)
+
+    def __init__(
+        self,
+        clients: list,
+        features: dict,
+        adv_times: list[str],
+        mapper: "ClientMapper",
+        matcher: "ImageMatcher",
+        counter: DailyCounter,
+        notifier: TelegramNotifier,
+        logger: Logger,
+        adv_status_callback=None,   # (client_id, slots: list[int]) → None
+    ):
+        self.clients = clients
+        self.features = features
+        self.adv_times = adv_times          # ["00:00", "00:30", "09:10", "09:40"]
+        self.mapper = mapper
+        self.matcher = matcher
+        self.counter = counter
+        self.notifier = notifier
+        self.logger = logger
+        self.adv_status_callback = adv_status_callback
+
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._fired: set[str] = set()       # 당일 이미 실행된 시각 (HH:MM)
+
+    # ── 외부 제어 ──────────────────────────────
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self.schedule_loop, daemon=True, name="Adventure"
+        )
+        self._thread.start()
+
+    def stop(self):
+        self._stop_event.set()
+
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    # ── 스케줄 감시 루프 ──────────────────────
+    def schedule_loop(self):
+        self.logger.info("환수의 모험 스케줄러 시작")
+        last_date = str(date.today())
+
+        while not self._stop_event.is_set():
+            # 자정 초기화
+            today = str(date.today())
+            if today != last_date:
+                self._fired.clear()
+                last_date = today
+                self.logger.info("환수의 모험 일일 카운트 초기화 (자정)")
+                self.notifier.send("환수의 모험 카운트 자정 초기화", key="midnight_reset")
+
+            now_hm = datetime.now().strftime("%H:%M")
+            if now_hm in self.adv_times and now_hm not in self._fired:
+                self._fired.add(now_hm)
+                label = "메인" if self.adv_times.index(now_hm) % 2 == 0 else "백업"
+                self.logger.info(f"환수의 모험 {now_hm} {label} 실행 시작")
+                self.run_scan(label)
+
+            self._stop_event.wait(timeout=20)   # 20초 간격으로 시각 확인
+
+        self.logger.info("환수의 모험 스케줄러 종료")
+
+    # ── 전체 클라이언트 순회 ──────────────────
+    def run_scan(self, label: str = ""):
+        if not self.features.get("adventure", True):
+            self.logger.info("환수의 모험 기능 OFF — 스킵")
+            return
+
+        active = [c for c in self.clients if c.get("enabled") and c.get("hwnd")]
+        if not active:
+            self.logger.warning("환수의 모험: 활성 클라이언트 없음")
+            return
+
+        for client in active:
+            if self._stop_event.is_set():
+                break
+            self.process_client(client, label)
+            self._stop_event.wait(timeout=self.CLIENT_DELAY)
+
+    # ── 클라이언트 1개 처리 ───────────────────
+    def process_client(self, client: dict, label: str = ""):
+        cid = client["id"]
+        region = client["region"]
+
+        if not self.mapper.focus_client(cid):
+            return
+
+        # 모험 창 진입
+        if PYAUTOGUI_AVAILABLE:
+            pyautogui.hotkey("ctrl", "shift", "r")
+        else:
+            self.logger.warning(f"C{cid} pyautogui 미설치 — Ctrl+Shift+R 스킵")
+            return
+        time.sleep(1.0)
+
+        processed = 0
+        for slot in range(1, 5):
+            if self._stop_event.is_set():
+                break
+            done = self.process_slot(client, slot)
+            if done:
+                processed += 1
+            self._stop_event.wait(timeout=self.SLOT_DELAY)
+
+        # ESC로 창 닫기
+        if PYAUTOGUI_AVAILABLE:
+            pyautogui.press("escape")
+
+        if processed > 0:
+            self.logger.info(f"C{cid} 환수의 모험 {label} — {processed}슬롯 처리 완료")
+            self.notifier.send(f"[C{cid}] 환수의 모험 {processed}슬롯 완료", key="adventure")
+        else:
+            self.logger.info(f"C{cid} 환수의 모험 {label} — 처리 슬롯 없음")
+
+        # GUI 업데이트
+        self._notify_status(cid)
+
+    # ── 슬롯 1회 처리 ────────────────────────
+    def process_slot(self, client: dict, slot: int) -> bool:
+        """
+        슬롯 처리 성공 시 True, 스킵/실패 시 False
+        """
+        cid = client["id"]
+        region = client["region"]
+
+        # 당일 2회 완료된 슬롯 스킵
+        if self.counter.adv_count(cid, slot) >= self.ADV_MAX:
+            return False
+
+        # adv_complete 탐색
+        pos = self.matcher.find_in_region("adv_complete", region)
+        if not pos:
+            return False     # 이 슬롯은 완료 상태 아님 → 스킵
+
+        # adv_complete 클릭
+        pyautogui.click(pos[0], pos[1])
+        time.sleep(0.6)
+
+        # adv_confirm 클릭
+        pos_confirm = self.matcher.find_in_region("adv_confirm", region)
+        if not pos_confirm:
+            self.logger.warning(f"C{cid} 슬롯{slot} adv_confirm 미발견")
+            pyautogui.press("escape")
+            return False
+        pyautogui.click(pos_confirm[0], pos_confirm[1])
+        time.sleep(0.6)
+
+        # adv_restart 클릭
+        pos_restart = self.matcher.find_in_region("adv_restart", region)
+        if not pos_restart:
+            self.logger.warning(f"C{cid} 슬롯{slot} adv_restart 미발견")
+            pyautogui.press("escape")
+            return False
+        pyautogui.click(pos_restart[0], pos_restart[1])
+        time.sleep(0.6)
+
+        self.counter.adv_increment(cid, slot)
+        cnt = self.counter.adv_count(cid, slot)
+        self.logger.info(f"C{cid} 슬롯{slot} 재시작 ({cnt}/{self.ADV_MAX})")
+        return True
+
+    # ── GUI 콜백 ─────────────────────────────
+    def _notify_status(self, cid: int):
+        if self.adv_status_callback:
+            slots = self.counter.adv_slots_summary(cid)
+            self.adv_status_callback(cid, slots)
+
+
+# ─────────────────────────────────────────────
 # GUI — RegionSelector (영역 선택 오버레이)
 # ─────────────────────────────────────────────
 class RegionSelector:
@@ -919,12 +1128,28 @@ class StatusPanel(ttk.LabelFrame):
         self.next_var = tk.StringVar(value="다음구간: —")
         ttk.Label(self, textvariable=self.next_var, foreground="blue").pack(anchor="w")
 
+        # 클라이언트별 슬롯 카운트 캐시 (GUI 갱신용)
+        self._adv_slots: dict[int, list[int]] = {i: [0, 0, 0, 0] for i in range(1, 5)}
+
         self.state_var = tk.StringVar(value="⏸ 대기 중")
         ttk.Label(self, text="상태:").pack(anchor="w", pady=(4, 0))
         ttk.Label(self, textvariable=self.state_var).pack(anchor="w", padx=8)
 
         self.hunt_timer_var = tk.StringVar(value="")
         ttk.Label(self, textvariable=self.hunt_timer_var, foreground="gray").pack(anchor="w", padx=8)
+
+    def update_adv_status(self, cid: int, slots: list[int]):
+        """환수의 모험 슬롯 상태 갱신 (slots: [c1,c2,c3,c4] 각 0/1/2)"""
+        self._adv_slots[cid] = slots
+        parts = []
+        for c in range(1, 5):
+            s = self._adv_slots[c]
+            icons = "".join("●" if v >= 2 else "◐" if v == 1 else "○" for v in s)
+            parts.append(f"C{c}[{icons}]")
+        self.adv_var.set("환수모험: " + " ".join(parts))
+
+    def update_next_segment(self, label: str):
+        self.next_var.set(label)
 
     def update_hunt_status(self, cid: int, elapsed_sec: float, phase: str):
         """자동사냥 타이머 상태를 GUI에서 안전하게 업데이트"""
@@ -998,6 +1223,7 @@ class App(tk.Tk):
         self.counter = DailyCounter()
         self.notifier = TelegramNotifier(self.config_data["telegram"], self.logger)
         self.hunt_engine: AutoHuntEngine | None = None
+        self.adv_engine: AdventureEngine | None = None
 
         # 레이아웃
         self._build_ui()
@@ -1164,6 +1390,29 @@ class App(tk.Tk):
             status_callback=_status_cb,
         )
         self.hunt_engine.start()
+
+        def _adv_status_cb(cid, slots):
+            self.after(0, lambda: self.status_panel.update_adv_status(cid, slots))
+
+        self.adv_engine = AdventureEngine(
+            clients=self.config_data["clients"],
+            features=self.config_data["features"],
+            adv_times=self.config_data.get("adventure_times", ["00:00", "00:30", "09:10", "09:40"]),
+            mapper=self.mapper,
+            matcher=self.matcher,
+            counter=self.counter,
+            notifier=self.notifier,
+            logger=self.logger,
+            adv_status_callback=_adv_status_cb,
+        )
+        self.adv_engine.start()
+
+        # 저장된 카운트로 GUI 초기 슬롯 표시 복원
+        for c in self.config_data["clients"]:
+            cid = c["id"]
+            slots = self.counter.adv_slots_summary(cid)
+            self.status_panel.update_adv_status(cid, slots)
+
         self.logger.info("툴 시작 ▶")
         self.status_panel.state_var.set("▶ 자동사냥 시작됨")
 
@@ -1171,6 +1420,9 @@ class App(tk.Tk):
         if self.hunt_engine:
             self.hunt_engine.stop()
             self.hunt_engine = None
+        if self.adv_engine:
+            self.adv_engine.stop()
+            self.adv_engine = None
         self.logger.info("툴 정지 ⏹")
         self.status_panel.state_var.set("⏸ 정지")
         self.status_panel.hunt_timer_var.set("")
