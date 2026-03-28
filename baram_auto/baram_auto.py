@@ -11,7 +11,7 @@ import sys
 import time
 import threading
 import logging
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from pathlib import Path
 
 # Windows 전용 모듈 (실행 환경 체크)
@@ -69,10 +69,22 @@ IMAGE_FILES = [
 
 GAME_WINDOW_TITLE = "Kingdom of the Winds"
 
+# ── 타이머 상수 ──────────────────────────────
 HUNT_TIMER_MIN  = 60    # 사냥의 길 수령 기준 (분)
 POPUP_TIMER_MIN = 122   # 팝업 대기 시작 기준 (분)
 POPUP_WAIT_MAX  = 5     # 팝업 최대 대기 (분)
 FAIL_LIMIT      = 5     # 연속 이미지 탐색 실패 → 클라이언트 비활성
+
+# ── 딜레이 상수 (실게임 테스트 후 조정) ─────
+DELAY_FOCUS     = 0.30  # SetForegroundWindow 후 대기(초)
+DELAY_HOTKEY    = 0.80  # 단축키 입력 후 UI 렌더 대기(초)
+DELAY_CLICK     = 0.30  # 클릭 후 반응 대기(초)
+DELAY_STEP      = 0.60  # 이미지 탐색 단계 간 대기(초)
+DELAY_CLIENT    = 1.50  # 클라이언트 간 전환 대기(초)
+DELAY_SHRINE    = 3.00  # 신수유적 엔터 후 연출 대기(초)
+
+# ── 이미지 인식 기본 유사도 ──────────────────
+DEFAULT_SIMILARITY = 0.85
 
 
 # ─────────────────────────────────────────────
@@ -512,14 +524,14 @@ class AutoHuntEngine:
 
         self.logger.info(f"C{cid} 사냥의 길 수령 시작")
         self._hotkey("ctrl", "shift", "e")
-        time.sleep(0.8)
+        time.sleep(DELAY_HOTKEY)
 
         found = self.matcher.click_if_found(
             "hunting_reward", client["region"],
             action_callback=lambda pos: self._click(pos)
         )
         if found:
-            time.sleep(0.3)
+            time.sleep(DELAY_CLICK)
             self._press("escape")
             self.counter.mark_done("hunting_road", cid)
             self.logger.info(f"C{cid} 사냥의 길 수령 완료 ✅")
@@ -606,9 +618,9 @@ class AdventureEngine:
     자동사냥과 독립 스레드로 동작 (pause_flag 사용 안 함).
     """
 
-    ADV_MAX = 2          # 슬롯 1회당 일일 최대 실행 횟수
-    SLOT_DELAY = 1.0     # 슬롯 간 대기(초)
-    CLIENT_DELAY = 1.5   # 클라이언트 간 대기(초)
+    ADV_MAX = 2
+    SLOT_DELAY   = DELAY_STEP
+    CLIENT_DELAY = DELAY_CLIENT
 
     def __init__(
         self,
@@ -708,7 +720,7 @@ class AdventureEngine:
         else:
             self.logger.warning(f"C{cid} pyautogui 미설치 — Ctrl+Shift+R 스킵")
             return
-        time.sleep(1.0)
+        time.sleep(DELAY_HOTKEY)
 
         processed = 0
         for slot in range(1, 5):
@@ -751,7 +763,7 @@ class AdventureEngine:
 
         # adv_complete 클릭
         pyautogui.click(pos[0], pos[1])
-        time.sleep(0.6)
+        time.sleep(DELAY_STEP)
 
         # adv_confirm 클릭
         pos_confirm = self.matcher.find_in_region("adv_confirm", region)
@@ -760,7 +772,7 @@ class AdventureEngine:
             pyautogui.press("escape")
             return False
         pyautogui.click(pos_confirm[0], pos_confirm[1])
-        time.sleep(0.6)
+        time.sleep(DELAY_STEP)
 
         # adv_restart 클릭
         pos_restart = self.matcher.find_in_region("adv_restart", region)
@@ -769,7 +781,7 @@ class AdventureEngine:
             pyautogui.press("escape")
             return False
         pyautogui.click(pos_restart[0], pos_restart[1])
-        time.sleep(0.6)
+        time.sleep(DELAY_STEP)
 
         self.counter.adv_increment(cid, slot)
         cnt = self.counter.adv_count(cid, slot)
@@ -781,6 +793,329 @@ class AdventureEngine:
         if self.adv_status_callback:
             slots = self.counter.adv_slots_summary(cid)
             self.adv_status_callback(cid, slots)
+
+
+# ─────────────────────────────────────────────
+# DailyTaskEngine — 일일기능 순차 실행
+# ─────────────────────────────────────────────
+class DailyTaskEngine:
+    """
+    1구간 순차: 출세가도(C) → 신수의 유적(D, pause) → 문파 보상(F, pause)
+    채굴(G) 코드만 작성, 잠금 상태.
+    """
+
+    CLIENT_DELAY    = DELAY_CLIENT
+    TASK_DELAY      = DELAY_STEP
+    SHRINE_WAIT     = DELAY_SHRINE
+
+    def __init__(
+        self,
+        clients: list,
+        features: dict,
+        mapper: "ClientMapper",
+        matcher: "ImageMatcher",
+        counter: DailyCounter,
+        notifier: TelegramNotifier,
+        logger: Logger,
+        hunt_engine: "AutoHuntEngine | None" = None,
+        schedule_callback=None,   # (feature: str, done: bool) → None
+    ):
+        self.clients = clients
+        self.features = features
+        self.mapper = mapper
+        self.matcher = matcher
+        self.counter = counter
+        self.notifier = notifier
+        self.logger = logger
+        self.hunt_engine = hunt_engine
+        self.schedule_callback = schedule_callback
+        self._abort = False
+
+    def stop(self):
+        self._abort = True
+
+    def _active(self) -> list:
+        return [c for c in self.clients if c.get("enabled") and c.get("hwnd")]
+
+    def _set_pause(self, flag: bool):
+        if self.hunt_engine:
+            self.hunt_engine.pause_flag = flag
+
+    def _notify(self, feature: str, done: bool):
+        if self.schedule_callback:
+            self.schedule_callback(feature, done)
+
+    # ── 구간 순차 실행 ────────────────────────
+    def run_sequence(self, segment: int):
+        self._abort = False
+        self.logger.info(f"[{segment}구간] 일일기능 순차 시작")
+        if segment == 1:
+            self._run_achievement()
+            if self._abort:
+                return
+            self._run_shrine()
+            if self._abort:
+                return
+            self._run_guild()
+        self.logger.info(f"[{segment}구간] 일일기능 순차 완료 ✅")
+
+    # ── C: 출세가도 ───────────────────────────
+    def _run_achievement(self):
+        if not self.features.get("achievement", True):
+            self.logger.info("출세가도 OFF — 스킵")
+            return
+        cnt = 0
+        for c in self._active():
+            if self._abort:
+                break
+            if self._achievement_task(c):
+                cnt += 1
+            time.sleep(self.CLIENT_DELAY)
+        self._notify("achievement", cnt > 0)
+        self.logger.info(f"출세가도 완료 ({cnt}개)")
+        if cnt > 0:
+            self.notifier.send(f"출세가도 {cnt}개 완료 ✅", key="achievement")
+
+    def _achievement_task(self, client: dict) -> bool:
+        cid = client["id"]
+        if self.counter.is_done("achievement", cid):
+            self.logger.info(f"C{cid} 출세가도 당일 완료 — 스킵")
+            return False
+        if not self.mapper.focus_client(cid):
+            return False
+        if not PYAUTOGUI_AVAILABLE:
+            return False
+        pyautogui.hotkey("ctrl", "shift", "q")
+        time.sleep(DELAY_HOTKEY)
+        found = self.matcher.click_if_found(
+            "achievement_reward", client["region"],
+            action_callback=lambda p: pyautogui.click(p[0], p[1])
+        )
+        if found:
+            time.sleep(DELAY_CLICK)
+            pyautogui.press("escape")
+            self.counter.mark_done("achievement", cid)
+            self.logger.info(f"C{cid} 출세가도 완료 ✅")
+            return True
+        self.notifier.send(f"[C{cid}] 출세가도 achievement_reward 미발견 ⚠", key="error")
+        return False
+
+    # ── D: 신수의 유적 ────────────────────────
+    def _run_shrine(self):
+        if not self.features.get("shrine", True):
+            self.logger.info("신수의 유적 OFF — 스킵")
+            return
+        self._set_pause(True)
+        cnt = 0
+        for c in self._active():
+            if self._abort:
+                break
+            if self._shrine_task(c):
+                cnt += 1
+            time.sleep(self.CLIENT_DELAY)
+        self._set_pause(False)
+        self._notify("shrine", cnt > 0)
+        self.logger.info(f"신수의 유적 완료 ({cnt}개)")
+        if cnt > 0:
+            self.notifier.send(f"신수의 유적 {cnt}개 완료 ✅", key="shrine")
+
+    def _shrine_task(self, client: dict) -> bool:
+        cid = client["id"]
+        if self.counter.is_done("shrine", cid):
+            self.logger.info(f"C{cid} 신수의 유적 당일 완료 — 스킵")
+            return False
+        if not self.mapper.focus_client(cid) or not PYAUTOGUI_AVAILABLE:
+            return False
+        region = client["region"]
+
+        steps = [
+            ("shrine_menu_btn", DELAY_STEP),
+            ("shrine_icon",     DELAY_STEP),
+        ]
+        for img, wait in steps:
+            if not self.matcher.click_if_found(img, region, lambda p: pyautogui.click(p[0], p[1])):
+                self.logger.warning(f"C{cid} {img} 미발견")
+                self.notifier.send(f"[C{cid}] {img} 미발견 ⚠", key="error")
+                pyautogui.press("escape")
+                return False
+            time.sleep(wait)
+
+        pyautogui.press("o")
+        time.sleep(DELAY_HOTKEY)
+
+        for img in ("shrine_altar", "shrine_reward"):
+            if not self.matcher.click_if_found(img, region, lambda p: pyautogui.click(p[0], p[1])):
+                self.logger.warning(f"C{cid} {img} 미발견")
+                self.notifier.send(f"[C{cid}] {img} 미발견 ⚠", key="error")
+                pyautogui.press("escape")
+                return False
+            time.sleep(DELAY_STEP)
+
+        for _ in range(3):
+            pyautogui.press("enter")
+            time.sleep(self.SHRINE_WAIT)
+
+        self.counter.mark_done("shrine", cid)
+        self.logger.info(f"C{cid} 신수의 유적 완료 ✅")
+        return True
+
+    # ── F: 문파 보상 ──────────────────────────
+    def _run_guild(self):
+        if not self.features.get("guild", True):
+            self.logger.info("문파 보상 OFF — 스킵")
+            return
+        self._set_pause(True)
+        cnt = 0
+        for c in self._active():
+            if self._abort:
+                break
+            if self._guild_task(c):
+                cnt += 1
+            time.sleep(self.CLIENT_DELAY)
+        self._set_pause(False)
+        self._notify("guild", cnt > 0)
+        self.logger.info(f"문파 보상 완료 ({cnt}개)")
+        if cnt > 0:
+            self.notifier.send(f"문파 보상 {cnt}개 완료 ✅", key="guild")
+
+    def _guild_task(self, client: dict) -> bool:
+        cid = client["id"]
+        if self.counter.is_done("guild", cid):
+            self.logger.info(f"C{cid} 문파 보상 당일 완료 — 스킵")
+            return False
+        if not self.mapper.focus_client(cid) or not PYAUTOGUI_AVAILABLE:
+            return False
+        pyautogui.hotkey("ctrl", "shift", "w")
+        time.sleep(DELAY_HOTKEY)
+        found = self.matcher.click_if_found(
+            "guild_reward", client["region"],
+            action_callback=lambda p: pyautogui.click(p[0], p[1])
+        )
+        if found:
+            time.sleep(DELAY_CLICK)
+            pyautogui.press("escape")
+            self.counter.mark_done("guild", cid)
+            self.logger.info(f"C{cid} 문파 보상 완료 ✅")
+            return True
+        self.notifier.send(f"[C{cid}] guild_reward 미발견 ⚠", key="error")
+        return False
+
+    # ── G: 채굴 (v2.0 잠금 — 코드만) ─────────
+    def _mining_task(self, client: dict) -> bool:  # noqa: unused
+        cid = client["id"]
+        if self.counter.is_done("mining", cid) or not PYAUTOGUI_AVAILABLE:
+            return False
+        region = client["region"]
+        for img in ("shrine_menu_btn", "mining_icon"):
+            if not self.matcher.click_if_found(img, region, lambda p: pyautogui.click(p[0], p[1])):
+                return False
+            time.sleep(0.6)
+        pyautogui.press("o")
+        time.sleep(0.8)
+        if not self.matcher.click_if_found("mining_equipment", region, lambda p: pyautogui.click(p[0], p[1])):
+            return False
+        time.sleep(0.6)
+        for _ in range(6):
+            pyautogui.press("enter")
+            time.sleep(0.5)
+        self.counter.mark_done("mining", cid)
+        return True
+
+
+# ─────────────────────────────────────────────
+# Scheduler — 구간 감시 + 자정 초기화
+# ─────────────────────────────────────────────
+class Scheduler:
+    """
+    30초 간격으로 현재 시각 감시.
+    1구간(00:00~00:58) 진입 시 DailyTaskEngine.run_sequence(1) 실행.
+    """
+
+    SEGMENTS = [
+        (1, "00:00", "00:58"),
+    ]
+
+    def __init__(
+        self,
+        daily_engine: DailyTaskEngine,
+        logger: Logger,
+        segment_callback=None,   # (next_label: str) → None (카운트다운)
+        midnight_callback=None,  # () → None (자정 초기화 알림)
+    ):
+        self.daily_engine = daily_engine
+        self.logger = logger
+        self.segment_callback = segment_callback
+        self.midnight_callback = midnight_callback
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._fired: set[str] = set()
+
+    def start(self):
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._loop, daemon=True, name="Scheduler")
+        self._thread.start()
+
+    def stop(self):
+        self._stop_event.set()
+
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def _loop(self):
+        last_date = str(date.today())
+        self.logger.info("스케줄러 시작")
+
+        while not self._stop_event.is_set():
+            today = str(date.today())
+
+            # 자정 초기화
+            if today != last_date:
+                self._fired.clear()
+                last_date = today
+                self.logger.info("스케줄러 일일 초기화 (자정)")
+                if self.midnight_callback:
+                    self.midnight_callback()
+
+            now = datetime.now()
+            now_hm = now.strftime("%H:%M")
+
+            # 구간 진입 감시
+            for seg_num, start_t, end_t in self.SEGMENTS:
+                key = f"seg{seg_num}"
+                if start_t <= now_hm <= end_t and key not in self._fired:
+                    self._fired.add(key)
+                    self.logger.info(f"{seg_num}구간 진입 — 일일기능 순차 시작")
+                    threading.Thread(
+                        target=self.daily_engine.run_sequence,
+                        args=(seg_num,),
+                        daemon=True,
+                        name=f"DailySeq{seg_num}",
+                    ).start()
+
+            # 카운트다운 갱신
+            if self.segment_callback:
+                label = self._next_label(now)
+                self.segment_callback(label)
+
+            self._stop_event.wait(timeout=30)
+
+        self.logger.info("스케줄러 종료")
+
+    def _next_label(self, now: datetime) -> str:
+        targets = [(0, 0, "1구간"), (9, 10, "2구간"), (22, 10, "3구간")]
+        for h, m, name in targets:
+            target = now.replace(hour=h, minute=m, second=0, microsecond=0)
+            if target > now:
+                diff = int((target - now).total_seconds())
+                mm2, ss = divmod(diff, 60)
+                hh, mm2 = divmod(mm2, 60)
+                return f"다음구간: {name} ({h:02d}:{m:02d}) → {hh:02d}:{mm2:02d}:{ss:02d} 후"
+        # 오늘 모두 지남 → 내일 1구간
+        tomorrow = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        diff = int((tomorrow - now).total_seconds())
+        mm2, ss = divmod(diff, 60)
+        hh, mm2 = divmod(mm2, 60)
+        return f"다음구간: 1구간 (00:00) → {hh:02d}:{mm2:02d}:{ss:02d} 후"
 
 
 # ─────────────────────────────────────────────
@@ -929,7 +1264,7 @@ class ClientPanel(ttk.LabelFrame):
 class FeaturePanel(ttk.LabelFrame):
     FEATURES = [
         ("auto_hunt",    "자동사냥",    "상시",             False),
-        ("adventure",    "환수의 모험", "00:00/00:30/09:10/09:40", False),
+        ("adventure",    "환수의 모험", None,               False),   # 시각 입력 별도
         ("achievement",  "출세가도 보상","1구간 순차",       False),
         ("shrine",       "신수의 유적", "1구간 순차",        False),
         ("hunting_road", "사냥의 길",   "자동사냥 60분 후",  False),
@@ -938,14 +1273,16 @@ class FeaturePanel(ttk.LabelFrame):
         ("fantasy_trial","환상의 시련", "v2.0 예정",         True),
     ]
 
-    def __init__(self, parent, features: dict):
+    def __init__(self, parent, features: dict, adv_times: list):
         super().__init__(parent, text="기능 설정", padding=6)
         self.features = features
+        self.adv_times = adv_times          # 참조 유지 (저장 시 사용)
         self.vars: dict[str, tk.BooleanVar] = {}
+        self._adv_vars: list[tk.StringVar] = []
 
         ttk.Label(self, text="기능", width=16).grid(row=0, column=0, sticky="w")
         ttk.Label(self, text="ON/OFF", width=8).grid(row=0, column=1)
-        ttk.Label(self, text="비고", width=24).grid(row=0, column=2, sticky="w")
+        ttk.Label(self, text="비고", width=30).grid(row=0, column=2, sticky="w")
         ttk.Separator(self, orient="horizontal").grid(row=1, column=0, columnspan=3, sticky="ew", pady=2)
 
         for i, (key, label, note, locked) in enumerate(self.FEATURES, start=2):
@@ -958,10 +1295,37 @@ class FeaturePanel(ttk.LabelFrame):
                 ttk.Checkbutton(self, variable=var,
                                 command=lambda k=key, v=var: self._toggle(k, v)
                                 ).grid(row=i, column=1)
-            ttk.Label(self, text=note, width=24, foreground="gray").grid(row=i, column=2, sticky="w")
+
+            if key == "adventure":
+                # 4개 시각 Entry 필드
+                tf = ttk.Frame(self)
+                tf.grid(row=i, column=2, sticky="w")
+                defaults = adv_times if len(adv_times) == 4 else ["00:00", "00:30", "09:10", "09:40"]
+                for idx, t in enumerate(defaults):
+                    sv = tk.StringVar(value=t)
+                    self._adv_vars.append(sv)
+                    ent = ttk.Entry(tf, textvariable=sv, width=6)
+                    ent.pack(side=tk.LEFT, padx=1)
+                    ent.bind("<FocusOut>", lambda e, ix=idx, v=sv: self._update_adv_time(ix, v))
+            elif note:
+                ttk.Label(self, text=note, width=30, foreground="gray").grid(row=i, column=2, sticky="w")
 
     def _toggle(self, key, var):
         self.features[key] = var.get()
+
+    def _update_adv_time(self, idx: int, var: tk.StringVar):
+        val = var.get().strip()
+        # HH:MM 형식 검증
+        try:
+            h, m = val.split(":")
+            assert 0 <= int(h) <= 23 and 0 <= int(m) <= 59
+            self.adv_times[idx] = f"{int(h):02d}:{int(m):02d}"
+            var.set(self.adv_times[idx])
+        except Exception:
+            var.set(self.adv_times[idx])  # 원래 값으로 복원
+
+    def get_adv_times(self) -> list[str]:
+        return [v.get() for v in self._adv_vars] if self._adv_vars else self.adv_times
 
 
 # ─────────────────────────────────────────────
@@ -1115,31 +1479,54 @@ class TelegramPanel(ttk.LabelFrame):
 # GUI — StatusPanel
 # ─────────────────────────────────────────────
 class StatusPanel(ttk.LabelFrame):
+    _SCHED_LABELS = {
+        "achievement": "출세가도",
+        "shrine":      "신수유적",
+        "hunting_road":"사냥의길",
+        "guild":       "문파보상",
+    }
+
     def __init__(self, parent):
         super().__init__(parent, text="현황", padding=6)
 
-        self.schedule_var = tk.StringVar(value="출세가도 ⏳  신수유적 ⏳  사냥의길 ⏳  문파보상 ⏳")
+        # 스케줄 현황
         ttk.Label(self, text="스케줄:").pack(anchor="w")
-        ttk.Label(self, textvariable=self.schedule_var, foreground="gray").pack(anchor="w", padx=8)
+        self._sched_icons: dict[str, tk.StringVar] = {
+            k: tk.StringVar(value="⏳") for k in self._SCHED_LABELS
+        }
+        sched_frame = ttk.Frame(self)
+        sched_frame.pack(anchor="w", padx=8)
+        for key, label in self._SCHED_LABELS.items():
+            ttk.Label(sched_frame, text=f"{label} ").pack(side=tk.LEFT)
+            ttk.Label(sched_frame, textvariable=self._sched_icons[key], width=3).pack(side=tk.LEFT)
 
+        # 환수모험 슬롯 현황
+        self._adv_slots: dict[int, list[int]] = {i: [0, 0, 0, 0] for i in range(1, 5)}
         self.adv_var = tk.StringVar(value="환수모험: C1[○○○○] C2[○○○○] C3[○○○○] C4[○○○○]")
         ttk.Label(self, textvariable=self.adv_var).pack(anchor="w", pady=2)
 
+        # 다음 구간 카운트다운
         self.next_var = tk.StringVar(value="다음구간: —")
         ttk.Label(self, textvariable=self.next_var, foreground="blue").pack(anchor="w")
 
-        # 클라이언트별 슬롯 카운트 캐시 (GUI 갱신용)
-        self._adv_slots: dict[int, list[int]] = {i: [0, 0, 0, 0] for i in range(1, 5)}
-
-        self.state_var = tk.StringVar(value="⏸ 대기 중")
+        # 자동사냥 상태 / 타이머
         ttk.Label(self, text="상태:").pack(anchor="w", pady=(4, 0))
+        self.state_var = tk.StringVar(value="⏸ 대기 중")
         ttk.Label(self, textvariable=self.state_var).pack(anchor="w", padx=8)
-
         self.hunt_timer_var = tk.StringVar(value="")
         ttk.Label(self, textvariable=self.hunt_timer_var, foreground="gray").pack(anchor="w", padx=8)
 
+    def update_schedule_status(self, feature: str, done: bool):
+        """출세가도/신수유적/사냥의길/문파보상 완료 여부 표시"""
+        if feature in self._sched_icons:
+            self._sched_icons[feature].set("✅" if done else "❌")
+
+    def reset_schedule(self):
+        """자정 초기화 시 모든 스케줄 아이콘 ⏳ 로 리셋"""
+        for v in self._sched_icons.values():
+            v.set("⏳")
+
     def update_adv_status(self, cid: int, slots: list[int]):
-        """환수의 모험 슬롯 상태 갱신 (slots: [c1,c2,c3,c4] 각 0/1/2)"""
         self._adv_slots[cid] = slots
         parts = []
         for c in range(1, 5):
@@ -1152,7 +1539,6 @@ class StatusPanel(ttk.LabelFrame):
         self.next_var.set(label)
 
     def update_hunt_status(self, cid: int, elapsed_sec: float, phase: str):
-        """자동사냥 타이머 상태를 GUI에서 안전하게 업데이트"""
         if phase == "hunt_60":
             remain = max(0, HUNT_TIMER_MIN * 60 - elapsed_sec)
             m, s = divmod(int(remain), 60)
@@ -1217,13 +1603,15 @@ class App(tk.Tk):
 
         self.matcher = ImageMatcher(
             self.logger,
-            similarity=self.config_data.get("image_similarity", 0.85)
+            similarity=self.config_data.get("image_similarity", DEFAULT_SIMILARITY)
         )
         self.mapper = ClientMapper(self.config_data["clients"], self.logger)
         self.counter = DailyCounter()
         self.notifier = TelegramNotifier(self.config_data["telegram"], self.logger)
         self.hunt_engine: AutoHuntEngine | None = None
         self.adv_engine: AdventureEngine | None = None
+        self.daily_engine: DailyTaskEngine | None = None
+        self.scheduler: Scheduler | None = None
 
         # 레이아웃
         self._build_ui()
@@ -1272,19 +1660,19 @@ class App(tk.Tk):
                 for i in range(1, 5)
             ],
             "features": {},
+            "adventure_times": ["00:00", "00:30", "09:10", "09:40"],
             "image_similarity": 0.85,
             "telegram": {"bot_token": "", "chat_id": "", "notify": {}},
         }
 
     def _save_config(self):
         data = self.config_data.copy()
-        # hwnd는 저장하지 않음 (재시작 시 재매핑)
         for c in data["clients"]:
             c["hwnd"] = None
-        # 텔레그램 토큰/채팅ID 업데이트
         data["telegram"]["bot_token"] = self.telegram_panel.get_token()
         data["telegram"]["chat_id"] = self.telegram_panel.get_chat_id()
         data["image_similarity"] = self.matcher.similarity
+        data["adventure_times"] = self.feature_panel.get_adv_times()
         with open(CONFIG_PATH, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
         self.logger.info("설정 저장 완료")
@@ -1302,7 +1690,10 @@ class App(tk.Tk):
         self.client_panel.pack(fill=tk.X, pady=2)
 
         # 기능 패널
-        self.feature_panel = FeaturePanel(container, self.config_data["features"])
+        adv_times = self.config_data.setdefault(
+            "adventure_times", ["00:00", "00:30", "09:10", "09:40"]
+        )
+        self.feature_panel = FeaturePanel(container, self.config_data["features"], adv_times)
         self.feature_panel.pack(fill=tk.X, pady=2)
 
         # 이미지 패널
@@ -1407,22 +1798,72 @@ class App(tk.Tk):
         )
         self.adv_engine.start()
 
+        # DailyTaskEngine — 일일기능 순차 (hunt_engine 참조 필요)
+        def _sched_cb(feature, done):
+            self.after(0, lambda f=feature, d=done:
+                       self.status_panel.update_schedule_status(f, d))
+
+        self.daily_engine = DailyTaskEngine(
+            clients=self.config_data["clients"],
+            features=self.config_data["features"],
+            mapper=self.mapper,
+            matcher=self.matcher,
+            counter=self.counter,
+            notifier=self.notifier,
+            logger=self.logger,
+            hunt_engine=self.hunt_engine,
+            schedule_callback=_sched_cb,
+        )
+
+        # Scheduler — 구간 진입 감시
+        def _seg_cb(label):
+            self.after(0, lambda l=label: self.status_panel.update_next_segment(l))
+
+        def _midnight_cb():
+            self.after(0, self.status_panel.reset_schedule)
+            self.counter.reset()
+            self.notifier.send("자정 일일 카운트 초기화 완료", key="midnight_reset")
+
+        self.scheduler = Scheduler(
+            daily_engine=self.daily_engine,
+            logger=self.logger,
+            segment_callback=_seg_cb,
+            midnight_callback=_midnight_cb,
+        )
+        self.scheduler.start()
+
         # 저장된 카운트로 GUI 초기 슬롯 표시 복원
         for c in self.config_data["clients"]:
             cid = c["id"]
             slots = self.counter.adv_slots_summary(cid)
             self.status_panel.update_adv_status(cid, slots)
 
+        # 저장된 스케줄 완료 상태 복원
+        for feat in ("achievement", "shrine", "hunting_road", "guild"):
+            any_done = any(
+                self.counter.is_done(feat, c["id"])
+                for c in self.config_data["clients"]
+            )
+            self.status_panel.update_schedule_status(feat, any_done)
+
+        self.notifier.send("바람의나라 자동화 툴 시작 ▶", key="auto_hunt")
         self.logger.info("툴 시작 ▶")
         self.status_panel.state_var.set("▶ 자동사냥 시작됨")
 
     def _stop(self):
-        if self.hunt_engine:
-            self.hunt_engine.stop()
-            self.hunt_engine = None
+        if self.scheduler:
+            self.scheduler.stop()
+            self.scheduler = None
+        if self.daily_engine:
+            self.daily_engine.stop()
+            self.daily_engine = None
         if self.adv_engine:
             self.adv_engine.stop()
             self.adv_engine = None
+        if self.hunt_engine:
+            self.hunt_engine.stop()
+            self.hunt_engine = None
+        self.notifier.send("바람의나라 자동화 툴 정지 ⏹", key="auto_hunt")
         self.logger.info("툴 정지 ⏹")
         self.status_panel.state_var.set("⏸ 정지")
         self.status_panel.hunt_timer_var.set("")
